@@ -420,6 +420,8 @@ export class SessionVault {
       // old 模式下候选全超过 24 小时（加成天然为 0），所以不用额外关闭。
       recentBoostMin: rp.recentBoostMin,
       recentBoost: recallMode === 'auto' ? rp.recentBoost : 0,
+      // 用户消息堆降权：这类摘要逐字包含历史提问但没有答案，会把真正的答案挤下去
+      userOnlyPenalty: cfg.userOnlyPenalty ?? 1,
     });
 
     // 兜底：关键词层没命中时走一次原文全文检索

@@ -82,6 +82,42 @@ export function recencyBonus(periodTo, now, min, boost) {
 }
 
 /**
+ * 「没有答案的摘要」降权系数。
+ *
+ * 有一类摘要 body 里**一条 `[助手]` 回答都没有**，只有用户说的话：
+ *
+ *   1. 多轮连续追问被压成一条（用户×17、助手×0）—— 摘要按时间窗口切，
+ *      正好切到一段全是用户提问、助手还没回答的区间
+ *   2. DSH 自己的上下文压缩摘要被当成用户消息入库（用户×1、助手×0，1201 字），
+ *      内容是「## Primary Request and Intent - Build a ...」这种机器生成的总结
+ *
+ * 为什么必须降权：它们**逐字包含**了历史上的用户提问，所以任何一条旧 query
+ * 去查都会命中、分数还能打满，但**里面没有答案** —— 用户问过这个问题，
+ * 不代表库里有这个问题的答案。实测库里 53 条带标签的摘要里有 29 条是这种（55%），
+ * 它们吃掉了 20 条真实提问里 18 条的 top1，让 top1 相关率只剩 5%。
+ *
+ * 判定：**有用户发言、但没有一句助手回答**才算。两个条件都不能少：
+ *
+ *   - 光看「助手 == 0」会把**完全没有标签的纯文本摘要**也误判 ——
+ *     那种摘要无从判断有没有答案，只能保守当正常处理
+ *   - 光看「用户 ≥ 4」会漏掉第 2 类（长用户消息 + 0 条回答的压缩摘要）
+ *
+ * 一条摘要如果只有用户单方面说的话、连一句助手回复都没有，它对
+ * 「回想当时怎么解决的」这件事就没价值 —— 而这正是联想要做的事。
+ *
+ * @param {number} ucnt 用户发言条数
+ * @param {number} acnt 助手发言条数
+ * @param {number} penalty 降权系数（1 = 关闭）
+ */
+export function userOnlyFactor(ucnt, acnt, penalty) {
+  const p = Number(penalty);
+  if (!Number.isFinite(p) || p >= 1 || p <= 0) return 1;
+  const u = Number(ucnt);
+  const a = Number(acnt);
+  return u > 0 && a === 0 ? p : 1;
+}
+
+/**
  * 结果缓存：同一次对话里 auto 与 tool 常常用同一句话各查一遍。
  * 用「代号」失效 —— 每次扫描入库后代号 +1，旧缓存自然作废。
  */
@@ -212,6 +248,8 @@ export function gate(db, query, opts = {}) {
     // 默认 0 = 关闭，保持与 0.6.3 完全一致的行为。
     recentBoostMin = 120,
     recentBoost = 0,
+    // 用户消息堆降权：见 userOnlyFactor()。1 = 关闭。
+    userOnlyPenalty = 1,
   } = opts;
 
   // 钩子：允许扩展改写查询（同义扩展、纠错、脱敏等）
@@ -230,7 +268,9 @@ export function gate(db, query, opts = {}) {
   const tagKey = sessionIds == null ? '' : `#${sessionIds.slice().sort().join(',')}`;
   // 时间窗口和加成也必须进键：同一个 query 在「只看近期 / 只看远期 / 不限」
   // 三种模式下结果完全不同，不进键的话切模式会拿到上一次的结果。
-  const timeKey = `${periodFrom ?? ''}-${periodTo ?? ''}-${recentBoost}-${recentBoostMin}`;
+  // 时间窗口、加成、用户消息堆降权都必须进键：同一个 query 在不同设置下结果完全不同，
+  // 不进键的话切换设置会拿到上一次的结果。这个坑踩过两次（第一次是时间窗口）。
+  const timeKey = `${periodFrom ?? ''}-${periodTo ?? ''}-${recentBoost}-${recentBoostMin}-${userOnlyPenalty}`;
   const cacheKey = `${cacheEpoch}\u0000${sessionId ?? ''}\u0000${tagKey}\u0000${timeKey}\u0000${limit}\u0000${threshold}\u0000${depth}\u0000${effectiveQuery}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
@@ -402,16 +442,36 @@ export function gate(db, query, opts = {}) {
 
     const lenOf = new Map();
     const toOf = new Map();
+    // 「用户消息堆」标记：body 里连续堆了很多 [用户] 发言、几乎没有 [助手] 回答的摘要。
+    //
+    // 为什么要单独标记：这类摘要**逐字包含**了历史上的用户提问，所以任何一条旧 query
+    // 去查都会"命中"它、而且分数能打满 —— 但它里面**没有答案**，只有用户自己的话。
+    // 实测库里 53 条带标签的摘要中有 29 条是这种（55%），它们吃掉了 20 条基准提问里
+    // 18 条的 top1，导致 top1 相关率只有 5%。
+    //
+    // 用 SQL 数字符出现次数而不是把 body 读回 JS：候选通常几十上百条，
+    // 每条 1000+ 字读回来没必要，这个表达式在 SQLite 里是纯字符串操作。
+    // '[用户]' 是 4 个字符，所以除以 4 得到次数。
+    const uOf = new Map();
+    const aOf = new Map();
     if (candIds.length > 0 && candIds.length <= 900) {
       try {
         const metaRows = db
           .prepare(
-            `SELECT id, LENGTH(body) AS len, period_to AS pt FROM summaries WHERE id IN (${candIds.map(() => '?').join(',')})`,
+            `SELECT id,
+                    LENGTH(body) AS len,
+                    period_to AS pt,
+                    (LENGTH(body) - LENGTH(REPLACE(body, '[用户]', ''))) / 4 AS ucnt,
+                    (LENGTH(body) - LENGTH(REPLACE(body, '[助手]', ''))) / 4 AS acnt
+             FROM summaries WHERE id IN (${candIds.map(() => '?').join(',')})`,
           )
           .all(...candIds);
         for (const r of metaRows) {
-          lenOf.set(Number(r.id), Number(r.len) || 0);
-          if (r.pt) toOf.set(Number(r.id), Number(r.pt));
+          const id = Number(r.id);
+          lenOf.set(id, Number(r.len) || 0);
+          if (r.pt) toOf.set(id, Number(r.pt));
+          uOf.set(id, Number(r.ucnt) || 0);
+          aOf.set(id, Number(r.acnt) || 0);
         }
       } catch {
         // 忽略：没有长度信息时 hubFactor 走 len=0 分支，等于不降权
@@ -428,17 +488,20 @@ export function gate(db, query, opts = {}) {
         const spreadScore = 0.25 * (v.spreadRaw / spreadDenom);
         const len = lenOf.get(summaryId) ?? 0;
         const hub = hubFactor(len);
+        const dumpFactor = userOnlyFactor(uOf.get(summaryId) ?? 0, aOf.get(summaryId) ?? 0, userOnlyPenalty);
         const recency = recencyBonus(toOf.get(summaryId), nowMs, recentBoostMin, recentBoost);
         return {
           summaryId,
           boost,
-          score: Math.min(1, Math.max(0, (seedScore + spreadScore) * hub + boost + recency)),
+          // 降权顺序：长度(hub) → 用户消息堆(dumpFactor) → 再加 boost
+          score: Math.min(1, Math.max(0, (seedScore + spreadScore) * hub * dumpFactor + boost + recency)),
           seedHits: v.seedHits,
           // 诊断：这条为什么得了这个分。只用于回看，不参与打分。
           diag: {
             seedScore: Number(seedScore.toFixed(3)),
             spreadScore: Number(spreadScore.toFixed(3)),
             hub: Number(hub.toFixed(3)),
+            dump: Number(dumpFactor.toFixed(3)),
             boost: Number(boost.toFixed(3)),
             recency: Number(recency.toFixed(3)),
             len,

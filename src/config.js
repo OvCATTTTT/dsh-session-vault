@@ -54,6 +54,17 @@ export function defaults(env) {
     spreadJump: 0.4,
     spreadThreshold: 0.15,
 
+    // ── 没有答案的摘要降权 ──
+    //
+    // body 里一条 [助手] 回答都没有的摘要（连续追问堆成的、或被当成用户消息入库的
+    // 上下文压缩摘要），逐字包含了历史上的用户提问 —— 任何一条旧 query 去查都会
+    // 命中、分数还能打满，但里面没有答案。
+    //
+    // 实测：20 条真实提问里 18 条的 top1 被这类摘要吃掉。
+    // 0.3 是饱和点（再降到 0.2 / 0.1 结果不再变化），选它留一点余量。
+    // 1 = 关闭。基准见 scripts/eval-recall-v2.mjs。
+    userOnlyPenalty: 0.3,
+
     // ── 联想模式 ──
     //
     // 一个下拉覆盖四种场景，用户不用去组合「范围 + 加成」两个参数：
@@ -154,6 +165,8 @@ export function normalizeConfig(raw, env) {
   const RECALL_MODES = ['auto', 'recent', 'old', 'all'];
   merged.recallMode = RECALL_MODES.includes(merged.recallMode) ? merged.recallMode : base.recallMode;
   merged.recallWindowDays = Math.round(clampNumber(merged.recallWindowDays, { min: 1, max: 3650, fallback: base.recallWindowDays }));
+  // 用户消息堆降权系数：0.05~1，1 = 关闭。低于 0.05 等于直接毙掉这类摘要。
+  merged.userOnlyPenalty = clampNumber(merged.userOnlyPenalty, { min: 0.05, max: 1, fallback: base.userOnlyPenalty });
   merged.maxEventChars = Math.round(clampNumber(merged.maxEventChars, { min: 1000, max: 5000000, fallback: base.maxEventChars }));
   merged.summaryMaxChars = Math.round(clampNumber(merged.summaryMaxChars, { min: 200, max: 20000, fallback: base.summaryMaxChars }));
   merged.ftsMaxChars = Math.round(clampNumber(merged.ftsMaxChars, { min: 500, max: 500000, fallback: base.ftsMaxChars }));
