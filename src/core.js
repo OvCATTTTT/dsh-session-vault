@@ -67,6 +67,18 @@ export const SWITCHES = Object.freeze({
   autoHint: { label: '主动联想（每轮自动检测并注入记忆提示）', default: true },
 });
 
+/**
+ * 联想模式：一个下拉覆盖四种场景，用户不用去组合「时间范围 + 加成」两个参数。
+ *
+ *   auto   自动       不限时间，近期内容靠加成浮上来（默认）
+ *   recent 只看近期   硬过滤：只要最近 N 天的
+ *   old    只看远期   硬过滤：只要 N 天之前的
+ *   all    不分时间   不限时间、无加成（0.6.3 的原行为）
+ *
+ * 「只看远期」时加成天然失效 —— 加成只对 24 小时内生效，远期候选全都更早。
+ */
+export const RECALL_MODES = Object.freeze(['auto', 'recent', 'old', 'all']);
+
 export class SessionVault {
   /**
    * @param {object} opts
@@ -373,6 +385,23 @@ export class SessionVault {
       }
     }
 
+    // ── 联想模式 → 时间窗口 ──
+    //
+    // auto  不限时间（加成负责让近期浮上来）
+    // recent 只要最近 N 天
+    // old    只要 N 天之前
+    // all    不限时间、无加成（0.6.3 原行为）
+    //
+    // 优先读数据库 meta 里的运行期设置（界面上能改、立刻生效），
+    // 没设过才退回配置文件里的默认值。这样用户不用改 DSH 配置、不用重启。
+    const rp = this.getRecallPolicy(db);
+    const recallMode = rp.mode;
+    const windowDays = rp.windowDays;
+    const windowMs = windowDays * 86400000;
+    const boundary = Date.now() - windowMs;
+    const periodFrom = recallMode === 'recent' ? boundary : null;
+    const periodTo = recallMode === 'old' ? boundary : null;
+
     const result = gate(db, query, {
       limit: opts.limit ?? cfg.hintMaxItems ?? 3,
       threshold: opts.threshold ?? cfg.hintThreshold ?? 0.35,
@@ -384,6 +413,13 @@ export class SessionVault {
       maxSpreadTerms: cfg.maxSpreadTerms ?? 400,
       sessionId: scope === 'own' ? opts.sessionId ?? null : null,
       sessionIds: tagSessionIds,
+      // 时间窗口硬过滤：只在 recent / old 模式下传
+      periodFrom,
+      periodTo,
+      // 时间加成：只在 auto 模式下生效。recent 模式下候选本来就全是近期的，
+      // old 模式下候选全超过 24 小时（加成天然为 0），所以不用额外关闭。
+      recentBoostMin: rp.recentBoostMin,
+      recentBoost: recallMode === 'auto' ? rp.recentBoost : 0,
     });
 
     // 兜底：关键词层没命中时走一次原文全文检索
@@ -1095,6 +1131,74 @@ export class SessionVault {
     if (!spec) throw new Error(`session-vault: 未知开关 "${name}"`);
     this.open().prepare('DELETE FROM meta WHERE key = ?').run(`flag:${name}`);
     return this.switchState(name);
+  }
+
+  // ── 联想模式（界面可改、立刻生效、重启保留）────────────────────────────
+  //
+  // 为什么不写 DSH 配置文件：宿主那边配置是只读的，插件自己改不了，
+  // 用户也得改文件 + 重启。存进 meta 表既能即时生效，也让「界面能改」
+  // 这件事真的成立。
+
+  /**
+   * 读取当前联想模式设置。
+   * @param {object} [db] 可传入已打开的库，省一次 open()
+   */
+  getRecallPolicy(db = null) {
+    const d = db ?? this.open();
+    const cfg = this.config ?? {};
+    const dbMode = metaGet(d, 'recall:mode', null);
+    const dbDays = metaGet(d, 'recall:window_days', null);
+    const dbBoost = metaGet(d, 'recall:boost', null);
+    const dbBoostMin = metaGet(d, 'recall:boost_min', null);
+
+    const mode = dbMode ?? cfg.recallMode ?? 'auto';
+    const days = dbDays == null ? (cfg.recallWindowDays ?? 1) : Number(dbDays);
+    const boost = dbBoost == null ? (cfg.recentBoost ?? 0) : Number(dbBoost);
+    const boostMin = dbBoostMin == null ? (cfg.recentBoostMin ?? 1440) : Number(dbBoostMin);
+
+    return {
+      mode: RECALL_MODES.includes(mode) ? mode : 'auto',
+      windowDays: Number.isFinite(days) ? Math.max(1, Math.min(3650, Math.round(days))) : 1,
+      recentBoost: Number.isFinite(boost) ? Math.max(0, Math.min(0.3, boost)) : 0,
+      recentBoostMin: Number.isFinite(boostMin) ? Math.max(5, Math.min(43200, Math.round(boostMin))) : 1440,
+      // 'db' = 界面上改过；'config' = 用配置文件里的值
+      source: {
+        mode: dbMode == null ? 'config' : 'db',
+        windowDays: dbDays == null ? 'config' : 'db',
+        recentBoost: dbBoost == null ? 'config' : 'db',
+        recentBoostMin: dbBoostMin == null ? 'config' : 'db',
+      },
+    };
+  }
+
+  /**
+   * 保存联想模式设置。只写传进来的字段，其余保持不变。
+   * @param {{ mode?: string, windowDays?: number, recentBoost?: number, recentBoostMin?: number }} patch
+   */
+  setRecallPolicy(patch = {}) {
+    const d = this.open();
+    if (patch.mode !== undefined) {
+      if (!RECALL_MODES.includes(patch.mode)) {
+        throw new Error(`session-vault: 未知联想模式 "${patch.mode}"。可用：${RECALL_MODES.join(', ')}`);
+      }
+      metaSet(d, 'recall:mode', patch.mode);
+    }
+    if (patch.windowDays !== undefined) {
+      const n = Math.round(Number(patch.windowDays));
+      if (!Number.isFinite(n) || n < 1 || n > 3650) throw new Error('session-vault: 天数必须在 1~3650 之间');
+      metaSet(d, 'recall:window_days', String(n));
+    }
+    if (patch.recentBoost !== undefined) {
+      const n = Number(patch.recentBoost);
+      if (!Number.isFinite(n) || n < 0 || n > 0.3) throw new Error('session-vault: 加成必须在 0~0.3 之间');
+      metaSet(d, 'recall:boost', String(n));
+    }
+    if (patch.recentBoostMin !== undefined) {
+      const n = Math.round(Number(patch.recentBoostMin));
+      if (!Number.isFinite(n) || n < 5 || n > 43200) throw new Error('session-vault: 「近期」窗口必须在 5~43200 分钟之间');
+      metaSet(d, 'recall:boost_min', String(n));
+    }
+    return this.getRecallPolicy(d);
   }
 
   /** 列出全部开关的当前状态。 */

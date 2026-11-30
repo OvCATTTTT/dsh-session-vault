@@ -46,6 +46,11 @@ const vault = new SessionVault({
   dshHome,
   log: () => {},
 });
+// A/B 用：设置 SV_RECENT_BOOST 可注入时间加成，默认 0 = 与线上默认一致。
+const evalBoost = Number(process.env.SV_RECENT_BOOST ?? 0);
+if (evalBoost > 0) {
+  vault.config = { ...vault.config, recentBoost: evalBoost, recentBoostMin: 1440 };
+}
 vault.open();
 
 let top1Rel = 0;

@@ -48,6 +48,40 @@ export function hubFactor(len) {
 }
 
 /**
+ * 时间加成：越近的摘要加越多。
+ *
+ * **为什么需要**：跨会话场景下（在会话 A 里问，会话 B 二十分钟前刚聊过），
+ * 「刚才聊的」价值远高于「三个月前的技术讨论」。而原来的打分完全不看时间，
+ * 两者同样相关度就同样分，近期内容会被海量历史挤掉。
+ *
+ * **为什么要小**：加成大了会让「近期但不相关」挤掉「久远但相关」。
+ * 这正是 0.6.0 评估基准要盯的东西 —— 默认值靠 A/B 定。
+ *
+ * 分级（`min` = recentBoostMin，默认 120 分钟）：
+ *   age ≤ min        → +boost        （默认 +0.1）
+ *   age ≤ 24 小时     → +boost / 2    （默认 +0.05）
+ *   更早              → 0
+ *
+ * @param {number|undefined} periodTo 摘要结束时间（毫秒）
+ * @param {number} now 当前时间（毫秒）
+ * @param {number} min 视为"刚才"的分钟数
+ * @param {number} boost 最高档加成
+ */
+export function recencyBonus(periodTo, now, min, boost) {
+  const b = Number(boost) || 0;
+  if (b <= 0) return 0;
+  const to = Number(periodTo) || 0;
+  if (!to) return 0;
+  const ageMin = (now - to) / 60000;
+  // 时间在未来（时钟漂移、或数据异常）时不给加成，避免反向惩罚
+  if (ageMin < 0) return 0;
+  const windowMin = Number(min) > 0 ? Number(min) : 120;
+  if (ageMin <= windowMin) return b;
+  if (ageMin <= 1440) return b / 2;
+  return 0;
+}
+
+/**
  * 结果缓存：同一次对话里 auto 与 tool 常常用同一句话各查一遍。
  * 用「代号」失效 —— 每次扫描入库后代号 +1，旧缓存自然作废。
  */
@@ -164,12 +198,20 @@ export function gate(db, query, opts = {}) {
     sessionId = null,
     // read_scope=tags 时传进来的一组会话白名单；null 表示不按标签限
     sessionIds = null,
+    // 时间窗口过滤（毫秒时间戳，左闭右开）。null = 不限。
+    // 「只看近期」传 periodFrom，「只看远期」传 periodTo。
+    periodFrom = null,
+    periodTo = null,
     maxDfRatio = 0.6,
     minSeedHits = 1,
     maxNeighbors = 30,
     maxFrontier = 100,
     maxSpreadTerms = 400,
     lazySpread = true,
+    // 时间加成：近期的摘要加一点分，让「刚才在另一个会话聊的」浮上来。
+    // 默认 0 = 关闭，保持与 0.6.3 完全一致的行为。
+    recentBoostMin = 120,
+    recentBoost = 0,
   } = opts;
 
   // 钩子：允许扩展改写查询（同义扩展、纠错、脱敏等）
@@ -186,7 +228,10 @@ export function gate(db, query, opts = {}) {
   // 两者都拼成空串的话，先查一次全库、再查一次空白名单会命中同一个缓存键，
   // 结果就是"应该什么都没有却返回了全部"。
   const tagKey = sessionIds == null ? '' : `#${sessionIds.slice().sort().join(',')}`;
-  const cacheKey = `${cacheEpoch}\u0000${sessionId ?? ''}\u0000${tagKey}\u0000${limit}\u0000${threshold}\u0000${depth}\u0000${effectiveQuery}`;
+  // 时间窗口和加成也必须进键：同一个 query 在「只看近期 / 只看远期 / 不限」
+  // 三种模式下结果完全不同，不进键的话切模式会拿到上一次的结果。
+  const timeKey = `${periodFrom ?? ''}-${periodTo ?? ''}-${recentBoost}-${recentBoostMin}`;
+  const cacheKey = `${cacheEpoch}\u0000${sessionId ?? ''}\u0000${tagKey}\u0000${timeKey}\u0000${limit}\u0000${threshold}\u0000${depth}\u0000${effectiveQuery}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
@@ -323,22 +368,56 @@ export function gate(db, query, opts = {}) {
       agg.set(row.summary, cur);
     }
 
-    // hub 降权：一次查回候选摘要的正文长度（通常几十条，开销可忽略）。
-    // 查不到就当作不降权，检索绝不能因为这个失败。
+    // hub 降权 + 时间加成：一次查回候选摘要的正文长度和结束时间。
+    //
+    // 时间加成是为「跨会话近期」场景加的：在会话 A 里问的问题，如果会话 B
+    // 二十分钟前刚聊过，那条命中的价值远高于三个月前的一条技术讨论。
+    // 但加成必须小 —— 否则「近期但不相关」会挤掉「久远但相关」。
+    // 默认值靠评估基准 A/B 定，见 CHANGELOG。
     const candIds = [...agg.keys()];
+
+    // 时间窗口过滤：先查出「时间上允许」的摘要 id。
+    // 单独查而不是塞进下面那条 IN 里，是因为 candIds 可能上千个（IN 参数太多），
+    // 而按 period_to 走索引筛出来的集合通常比候选小得多。
+    // 查不到就当作不过滤 —— 检索绝不能因为时间过滤失败而整条挂掉。
+    let allowedIds = null;
+    if (periodFrom != null || periodTo != null) {
+      try {
+        const conds = [];
+        const params = [];
+        if (periodFrom != null) {
+          conds.push('period_to >= ?');
+          params.push(Number(periodFrom));
+        }
+        if (periodTo != null) {
+          conds.push('period_to < ?');
+          params.push(Number(periodTo));
+        }
+        const rows = db.prepare(`SELECT id FROM summaries WHERE ${conds.join(' AND ')}`).all(...params);
+        allowedIds = new Set(rows.map((r) => Number(r.id)));
+      } catch (e) {
+        allowedIds = null;
+      }
+    }
+
     const lenOf = new Map();
+    const toOf = new Map();
     if (candIds.length > 0 && candIds.length <= 900) {
       try {
-        const lenRows = db
+        const metaRows = db
           .prepare(
-            `SELECT id, LENGTH(body) AS len FROM summaries WHERE id IN (${candIds.map(() => '?').join(',')})`,
+            `SELECT id, LENGTH(body) AS len, period_to AS pt FROM summaries WHERE id IN (${candIds.map(() => '?').join(',')})`,
           )
           .all(...candIds);
-        for (const r of lenRows) lenOf.set(Number(r.id), Number(r.len) || 0);
+        for (const r of metaRows) {
+          lenOf.set(Number(r.id), Number(r.len) || 0);
+          if (r.pt) toOf.set(Number(r.id), Number(r.pt));
+        }
       } catch {
         // 忽略：没有长度信息时 hubFactor 走 len=0 分支，等于不降权
       }
     }
+    const nowMs = Date.now();
 
     /** @type {Array<{ summaryId: number, score: number, seedHits: number }>} */
     const scored = [...agg.entries()]
@@ -349,10 +428,11 @@ export function gate(db, query, opts = {}) {
         const spreadScore = 0.25 * (v.spreadRaw / spreadDenom);
         const len = lenOf.get(summaryId) ?? 0;
         const hub = hubFactor(len);
+        const recency = recencyBonus(toOf.get(summaryId), nowMs, recentBoostMin, recentBoost);
         return {
           summaryId,
           boost,
-          score: Math.min(1, Math.max(0, (seedScore + spreadScore) * hub + boost)),
+          score: Math.min(1, Math.max(0, (seedScore + spreadScore) * hub + boost + recency)),
           seedHits: v.seedHits,
           // 诊断：这条为什么得了这个分。只用于回看，不参与打分。
           diag: {
@@ -360,11 +440,15 @@ export function gate(db, query, opts = {}) {
             spreadScore: Number(spreadScore.toFixed(3)),
             hub: Number(hub.toFixed(3)),
             boost: Number(boost.toFixed(3)),
+            recency: Number(recency.toFixed(3)),
             len,
             hitTerms: v.hitTerms ?? [],
           },
         };
       })
+      // 时间窗口过滤：不在允许集合里的直接排除。
+      // 放在打分之后是因为 allowedIds 可能为 null（查询失败），那时不过滤。
+      .filter((x) => !allowedIds || allowedIds.has(x.summaryId))
       .filter((x) => x.score >= threshold && x.seedHits >= minSeedHits)
       // 分数会被 1.0  clamp 住，所以并列时用 boost 做次级排序，
       // 否则排序器的加成在"多条都是满分"时会完全失效。

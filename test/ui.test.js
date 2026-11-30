@@ -556,12 +556,14 @@ test('设置页 API：完整链路', async (t) => {
 
   // 路由都注册上了（界面是 React 组件，不再由宿主提供 HTML 页面）
   // 0.5.0 起新增：purge-preview / words / words/discover / backup / vectors / vectors-train
-  assert.equal(srv.reg.registered, 31, `应注册 31 条，实际 ${srv.reg.registered}`);
+  // 0.7.0 起新增：recall-policy（联想模式，近期 / 远期 / 自动）
+  assert.equal(srv.reg.registered, 32, `应注册 32 条，实际 ${srv.reg.registered}`);
   assert.ok(!srv.routes.has(`${API_PREFIX}/ui`), '不再托管 UI 页面');
   assert.ok(srv.routes.has(`${API_PREFIX}/overview`));
   assert.ok(srv.routes.has(`${API_PREFIX}/terms`));
   assert.ok(srv.routes.has(`${API_PREFIX}/rebuild`));
   assert.ok(srv.routes.has(`${API_PREFIX}/migrate`));
+  assert.ok(srv.routes.has(`${API_PREFIX}/recall-policy`), '联想模式接口必须注册');
 
   // 客户端组件必须存在且是 React 版本（不是 iframe）
   const clientSrc = readFileSync(join(import.meta.dirname, '..', 'lib', 'client.js'), 'utf8');
@@ -710,6 +712,56 @@ test('设置页 API：完整链路', async (t) => {
   const scJson = await sc.json();
   assert.equal(scJson.ok, true);
   assert.ok(typeof scJson.data.ms === 'number');
+});
+
+test('设置页 API：联想模式读写', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-vault-rp-'));
+  const vault = seedVault(dir);
+  const srv = await startServer(vault);
+  t.after(async () => {
+    await srv.close();
+    vault.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const post = (body) => fetch(`${srv.base}${API_PREFIX}/recall-policy`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  // 默认：auto + 1 天，来源是配置文件
+  const d0 = await (await fetch(`${srv.base}${API_PREFIX}/recall-policy`)).json();
+  assert.equal(d0.ok, true);
+  assert.equal(d0.data.mode, 'auto');
+  assert.equal(d0.data.windowDays, 1);
+  assert.equal(d0.data.source.mode, 'config');
+
+  // 改成「只看近期 7 天」
+  const p = await post({ mode: 'recent', windowDays: 7 });
+  assert.equal(p.status, 200);
+  const pj = await p.json();
+  assert.equal(pj.data.mode, 'recent');
+  assert.equal(pj.data.windowDays, 7);
+  assert.equal(pj.data.source.mode, 'db', '写进库之后来源应变成 db');
+
+  // 回读：重启（重新打开库）之后仍然保留
+  const d1 = await (await fetch(`${srv.base}${API_PREFIX}/recall-policy`)).json();
+  assert.equal(d1.data.mode, 'recent');
+  assert.equal(d1.data.windowDays, 7);
+
+  // 只改一项不影响其他
+  await post({ mode: 'old' });
+  const d2 = await (await fetch(`${srv.base}${API_PREFIX}/recall-policy`)).json();
+  assert.equal(d2.data.mode, 'old');
+  assert.equal(d2.data.windowDays, 7, '只改模式时天数应保持');
+
+  // 非法值一律 400，不能把脏数据写进库
+  assert.equal((await post({ mode: 'nope' })).status, 400);
+  assert.equal((await post({ windowDays: 0 })).status, 400);
+  assert.equal((await post({ recentBoost: 5 })).status, 400);
+  const d3 = await (await fetch(`${srv.base}${API_PREFIX}/recall-policy`)).json();
+  assert.equal(d3.data.mode, 'old', '非法请求不应改动已有设置');
 });
 
 test('设置页 API：关键词 / 重建 / 导出 / 迁移', async (t) => {

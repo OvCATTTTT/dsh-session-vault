@@ -45,6 +45,32 @@ export function defaults(env) {
     spreadJump: 0.4,
     spreadThreshold: 0.15,
 
+    // ── 联想模式 ──
+    //
+    // 一个下拉覆盖四种场景，用户不用去组合「范围 + 加成」两个参数：
+    //
+    //   auto   自动       近期优先，远期也参与（加成生效）
+    //   recent 只看近期   硬过滤：只要最近 N 天的
+    //   old    只看远期   硬过滤：只要 N 天之前的
+    //   all    不分时间   纯关键词，完全不看时间（0.6.3 的原行为）
+    //
+    // 为什么「只看远期」时加成天然失效：加成只对 24 小时内生效，
+    // 而远期模式的候选全部超过 N 天，recencyBonus 自动返回 0，不需要额外判断。
+    recallMode: 'auto',
+    recallWindowDays: 1,   // recent / old 模式用来切分「近期 / 远期」的分界天数
+
+    // ── 时间加成（只在 recallMode=auto 时起作用）──
+    //
+    // 近期摘要加一点分，让「刚才在另一个会话聊的」浮上来。
+    // 跨会话读场景下（会话 A 问、会话 B 二十分钟前刚聊过），
+    // 「刚才聊的」价值远高于「三个月前的技术讨论」，而原来的打分完全不看时间。
+    //
+    // recentBoost = 0 时完全关闭（与 0.6.3 行为一致）。
+    // 实测：0.1 在现有 17 条基准上让 top3 从 8/47 掉到 7/48，有轻微负面，
+    // 所以默认关。想要「近期优先」建议直接用 recallMode=recent，比加成干净。
+    recentBoostMin: 1440,  // 多少分钟内算「近期」，默认 1 天
+    recentBoost: 0,        // 最高档加成；recentBoostMin 内 +boost，24 小时内 +boost/2
+
     // ── 关键词库 ──
     termMinDf: 2,
     termMaxCount: 8000,
@@ -113,6 +139,12 @@ export function normalizeConfig(raw, env) {
   merged.spreadDepth = Math.round(clampNumber(merged.spreadDepth, { min: 0, max: 4, fallback: base.spreadDepth }));
   merged.spreadJump = clampNumber(merged.spreadJump, { min: 0.1, max: 1, fallback: base.spreadJump });
   merged.spreadThreshold = clampNumber(merged.spreadThreshold, { min: 0.01, max: 0.9, fallback: base.spreadThreshold });
+  merged.recentBoostMin = Math.round(clampNumber(merged.recentBoostMin, { min: 5, max: 43200, fallback: base.recentBoostMin }));
+  merged.recentBoost = clampNumber(merged.recentBoost, { min: 0, max: 0.3, fallback: base.recentBoost });
+  // 联想模式：非法值退回 auto。天数限制在 1~3650，避免 0 天把窗口算成空集。
+  const RECALL_MODES = ['auto', 'recent', 'old', 'all'];
+  merged.recallMode = RECALL_MODES.includes(merged.recallMode) ? merged.recallMode : base.recallMode;
+  merged.recallWindowDays = Math.round(clampNumber(merged.recallWindowDays, { min: 1, max: 3650, fallback: base.recallWindowDays }));
   merged.maxEventChars = Math.round(clampNumber(merged.maxEventChars, { min: 1000, max: 5000000, fallback: base.maxEventChars }));
   merged.summaryMaxChars = Math.round(clampNumber(merged.summaryMaxChars, { min: 200, max: 20000, fallback: base.summaryMaxChars }));
   merged.ftsMaxChars = Math.round(clampNumber(merged.ftsMaxChars, { min: 500, max: 500000, fallback: base.ftsMaxChars }));

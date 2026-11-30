@@ -146,6 +146,46 @@ export function registerRoutes(ctx, deps) {
     }
   });
 
+  // ── 联想模式（近期 / 远期 / 自动 / 不分时间）───────────────────────────
+  //
+  // 设置存在数据库 meta 表里，改完立刻生效、不用重启。
+  // 界面上是「联想」tab 顶部那个策略块。
+  route('exact', `${API_PREFIX}/recall-policy`, async (req, res) => {
+    const vault = requireVault(res);
+    if (!vault) return;
+
+    if (req.method === 'GET') {
+      try {
+        return json(res, 200, { ok: true, data: vault.getRecallPolicy() });
+      } catch (error) {
+        return json(res, 400, { ok: false, error: String(error?.message ?? error) });
+      }
+    }
+
+    if (req.method !== 'POST') return json(res, 405, { ok: false, error: '只支持 GET / POST' });
+
+    let body;
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      return json(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+    }
+
+    // 白名单字段，避免把任意字段写进 meta
+    const patch = {};
+    if (body.mode !== undefined) patch.mode = String(body.mode);
+    if (body.windowDays !== undefined) patch.windowDays = Number(body.windowDays);
+    if (body.recentBoost !== undefined) patch.recentBoost = Number(body.recentBoost);
+    if (body.recentBoostMin !== undefined) patch.recentBoostMin = Number(body.recentBoostMin);
+
+    try {
+      const data = vault.setRecallPolicy(patch);
+      return json(res, 200, { ok: true, data });
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
   // ── 会话内容（挑选置顶来源用）───────────────────────────────────────────
   route('exact', `${API_PREFIX}/messages`, async (req, res) => {
     if (req.method !== 'GET') return json(res, 405, { ok: false, error: '只支持 GET' });
