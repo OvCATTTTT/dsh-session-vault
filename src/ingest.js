@@ -241,8 +241,20 @@ export function importSessionFile(db, file, cfg) {
   // 上百 MB，而对「找一句话」帮助有限。原文本身仍然完整保存在 events 里。
   const ftsMaxChars = Number(cfg.ftsMaxChars ?? 20000);
 
-  /** @type {Map<string, Array<object>>} */
-  const byTurn = new Map();
+  /**
+   * 按 seq 顺序收集所有要参与摘要的行。
+   *
+   * 为什么不再用 `row.turn` 分组：**DSH 日志里 user 消息的 turn 永远是 null**
+   * （实测 1049 条用户消息 100% 为 null，而 assistant / tool-call / tool-result 都有）。
+   * 原来 `key = String(row.turn ?? 0)` 会把**所有用户消息塌陷进同一个 `'0'` 组**，
+   * 攒成一条动辄 17~28 条用户发言、0 条助手回答的巨型摘要。
+   *
+   * 这种摘要的危害在 0.7.2 里量化过：它逐字包含历史上的提问，任何旧 query 去查
+   * 都必然命中、分数打满，但里面没有答案 —— 吃掉 20 条真实提问里 18 条的 top1。
+   *
+   * @type {Array<{ row: object, seq: number, i: number }>}
+   */
+  const ordered = [];
 
   tx(db, () => {
     let i = 0;
@@ -286,10 +298,11 @@ export function importSessionFile(db, file, cfg) {
           stats.duplicates += 1;
         }
 
-        const key = String(row.turn ?? 0);
-        if (!byTurn.has(key)) byTurn.set(key, []);
-        byTurn.get(key).push(row);
+        const seqNum = Number.isFinite(row.seq) ? Number(row.seq) : Number.MAX_SAFE_INTEGER;
+        ordered.push({ row, seq: seqNum, i: ordered.length });
       }
+      // `i` 是「第几个 text 块」，不是行号 —— 它参与上面的 ukey 去重键，
+      // 改成行号会让历史 events 的 ukey 全部变化、重扫时成倍重复入库。
       i += 1;
     }
 
@@ -304,61 +317,84 @@ export function importSessionFile(db, file, cfg) {
       sessionTitle = '';
     }
 
-    // ── 按轮生成摘要（超长的一轮拆成多条，保证覆盖不漏）──────────────────
+    // ── 按「一问一答」生成摘要 ──────────────────────────────────────────────
     //
-    // 早先版本「一轮只出一条摘要、超长直接截断」，结果埋在工具返回里的细节
-    // 完全进不了粗召回层（关键词层因此命中不到）。改为按字符预算切块：
-    // 一轮拆成 N 条摘要，hash 带块序号，增量重放仍幂等。
-    for (const [turnKey, rows] of byTurn) {
-      // 「记忆层」只收人和助手的对话。
-      //
-      // 工具调用/结果仍然会进 events（归档层，能搜、展开时能看到），
-      // 但**不参与摘要与关键词挖掘** —— 真实库里 tool-result 出现在 88% 的
-      // 摘要里，把关键词榜和摘要正文全污染了。分层之后：
-      //   · 记忆层（摘要/关键词）：只有 user / assistant
-      //   · 归档层（events）：工具内容仍在，memory_search 与展开都可查
-      //
-      // 另外要挡掉「标成 user 的注入内容」：DSH 每轮把 runtime context、
-      // 人设卡、system-reminder 也当作 user 消息写进日志，它们不是人说的话。
-      // 不过滤的话关键词榜会出现 `interpret`、`preceding`、`preparing` 这种。
-      const usable = rows.filter((r) => {
-        if (r.kind !== 'user' && r.kind !== 'assistant') return false;
-        if (r.kind === 'user' && looksLikePrompt(r.text)) return false;
-        return true;
-      });
-      if (usable.length === 0) continue;
+    // 切分原则（0.8.0 改）：**遇到新的用户发言、且当前块已经有助手回答，就切开**。
+    //
+    // 为什么不用 `row.turn` 分组：DSH 日志里 user 消息的 turn **永远是 null**
+    // （实测 1049 条用户消息 100% 为 null，而 assistant / tool-call / tool-result 都有）。
+    // 原来 `key = String(row.turn ?? 0)` 把所有用户消息塌陷进同一个 `'0'` 组，
+    // 攒成一条动辄 17~28 条用户发言、0 条助手回答的巨型摘要。
+    // 这类摘要逐字包含历史提问，任何旧 query 去查都必然命中、分数打满，
+    // 但里面没有答案 —— 0.7.2 量化过：它吃掉 20 条真实提问里 18 条的 top1。
+    //
+    // 现在的规则保证每一块**通常至少含一轮问答**；只有「用户连续追问、助手还没回」
+    // 才会出现纯用户块，而且那种块很短、不会再跨越多轮。
+    // 同时保留字符预算：一轮太长（工具调用多）时仍拆成多块，hash 带块序号保持幂等。
+    ordered.sort((a, b) => a.seq - b.seq || a.i - b.i);
 
-      // 标题优先级：用户真说的话 → 助手的回答 → 会话标题 → 轮次兜底。
-      // 必须跳过「注入的提示词」（人设卡、系统指令），否则几十条摘要标题一模一样，
-      // 检索结果也没法区分。这是真实数据上暴露出来的问题。
-      const userTitle = rows
-        .filter((r) => r.kind === 'user' && !looksLikePrompt(r.text))
-        .map((r) => firstLine(r.text, 60))
-        .find(Boolean);
-      const assistantTitle = rows
-        .filter((r) => r.kind === 'assistant')
-        .map((r) => firstLine(r.text, 60))
-        .find(Boolean);
-      const baseTitle = userTitle
-        || assistantTitle
-        || sessionTitle
-        || `第 ${turnKey} 轮 · 工具记录`;
+    // 「记忆层」只收人和助手的对话。
+    //
+    // 工具调用/结果仍然会进 events（归档层，能搜、展开时能看到），
+    // 但**不参与摘要与关键词挖掘** —— 真实库里 tool-result 出现在 88% 的
+    // 摘要里，把关键词榜和摘要正文全污染了。分层之后：
+    //   · 记忆层（摘要/关键词）：只有 user / assistant
+    //   · 归档层（events）：工具内容仍在，memory_search 与展开都可查
+    //
+    // 另外要挡掉「标成 user 的注入内容」：DSH 每轮把 runtime context、
+    // 人设卡、system-reminder 也当作 user 消息写进日志，它们不是人说的话。
+    // 不过滤的话关键词榜会出现 `interpret`、`preceding`、`preparing` 这种。
+    const usable = ordered.filter(({ row }) => {
+      if (row.kind !== 'user' && row.kind !== 'assistant') return false;
+      if (row.kind === 'user' && looksLikePrompt(row.text)) return false;
+      return true;
+    });
 
+    if (usable.length > 0) {
       /** 当前块累积的状态 */
       let parts = [];
       let used = 0;
-      let chunk = 0;
       let chunkRows = [];
+      let hasAssistant = false;   // 当前块里有没有助手的回答
+      let blockStartSeq = null;   // 块的起始 seq —— 当 hash 的稳定键
+      let chunk = 0;
 
       const flush = () => {
         let body = parts.join('\n').trim();
-        if (!body) return;
-        let title = chunk === 0 ? baseTitle : `${baseTitle}（续 ${chunk}）`;
+        if (!body) {
+          parts = [];
+          used = 0;
+          chunkRows = [];
+          hasAssistant = false;
+          return undefined;
+        }
+
+        // 标题优先级（同一块内）：用户真说的话 → 助手的回答 → 会话标题 → 兜底。
+        // 必须跳过「注入的提示词」（人设卡、系统指令），否则几十条摘要标题一模一样。
+        const userTitle = chunkRows
+          .filter((r) => r.kind === 'user' && !looksLikePrompt(r.text))
+          .map((r) => firstLine(r.text, 60))
+          .find(Boolean);
+        const assistantTitle = chunkRows
+          .filter((r) => r.kind === 'assistant')
+          .map((r) => firstLine(r.text, 60))
+          .find(Boolean);
+        let title = userTitle
+          || assistantTitle
+          || sessionTitle
+          || `第 ${chunk + 1} 块 · 工具记录`;
 
         // 扩展点：摘要入库前可改写标题/正文（例如自己接 LLM 生成更自然的摘要），
         // 或设 payload.drop = true 丢弃这一条。
         const hooked = emit(HOOK.SUMMARY_BEFORE_INSERT, { sessionId, kind: 'turn', title, body });
-        if (hooked?.drop) return;
+        if (hooked?.drop) {
+          parts = [];
+          used = 0;
+          chunkRows = [];
+          hasAssistant = false;
+          blockStartSeq = null;
+          return undefined;
+        }
         if (typeof hooked?.title === 'string' && hooked.title.trim()) title = hooked.title;
         if (typeof hooked?.body === 'string' && hooked.body.trim()) body = hooked.body;
 
@@ -374,7 +410,9 @@ export function importSessionFile(db, file, cfg) {
           periodTo: tsList.length ? Math.max(...tsList) : null,
           seqFrom: seqs.length ? Math.min(...seqs) : null,
           seqTo: seqs.length ? Math.max(...seqs) : null,
-          hash: contentHash('turn', sessionId, turnKey, chunk),
+          // 用「块起始 seq + 块序号」而不是 turn 号：turn 对用户消息是 null，
+          // 同一轮的超长块也靠 chunk 区分。增量重放仍幂等。
+          hash: contentHash('turn', sessionId, blockStartSeq ?? chunk, chunk),
         });
         if (id !== null) {
           // 过程性碎片（`现在开始应用补丁：` 这种）照样入库、能展开看，
@@ -386,25 +424,37 @@ export function importSessionFile(db, file, cfg) {
           }
           stats.newSummaries += 1;
         }
+
+        // 重置块状态
+        parts = [];
+        used = 0;
+        chunkRows = [];
+        hasAssistant = false;
+        blockStartSeq = null;
+        chunk += 1;
+        return undefined;
       };
 
-      for (const r of usable) {
+      for (const { row: r, seq } of usable) {
         const label = r.kind === 'user' ? '用户' : r.kind === 'assistant' ? '助手' : r.kind;
         const piece = `[${label}] ${r.text}`;
-        if (used > 0 && used + piece.length > summaryMaxChars) {
-          flush();
-          chunk += 1;
-          parts = [];
-          used = 0;
-          chunkRows = [];
-        }
+
+        // ① 新的一轮开始：遇到用户发言，且当前块已经有助手回答过 → 切开。
+        //    这是「按话题/轮次切」的核心：提问和它对应的回答必须留在同一块里。
+        if (r.kind === 'user' && hasAssistant && used > 0) flush();
+
+        // ② 超字符预算 → 切开（一轮本身很长时，保证覆盖不漏）
+        if (used > 0 && used + piece.length > summaryMaxChars) flush();
+
         // 单条本身就超预算时，按预算截断（原文仍在 events 里，不丢）
         const clipped = piece.length > summaryMaxChars
           ? `${piece.slice(0, summaryMaxChars)}…`
           : piece;
+        if (blockStartSeq === null) blockStartSeq = seq;
         parts.push(clipped);
         used += clipped.length;
         chunkRows.push(r);
+        if (r.kind === 'assistant') hasAssistant = true;
       }
       flush();
     }

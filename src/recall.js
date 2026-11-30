@@ -325,6 +325,8 @@ export function gate(db, query, opts = {}) {
   const seeds = [];
   // 诊断：被挡在种子之外的词，以及原因。联想页要能解释「为什么这个词没参与」。
   const blocked = [];
+  // 被「太常见」挡掉的词留一份，全部被挡时兜底用（见下面 seeds.length === 0 分支）
+  const tooCommon = [];
   for (const t of queryTokens) {
     const row = findTerm.get(t);
     if (!row) { blocked.push({ term: t, why: '词库里没有' }); continue; }
@@ -334,9 +336,25 @@ export function gate(db, query, opts = {}) {
     // （df>3），否则在小语料里 df=2 的词也会被误判成噪声，什么都搜不到。
     if (df > 3 && df > total * maxDfRatio) {
       blocked.push({ term: row.term, why: `过于常见（df ${df}/${total}）` });
+      tooCommon.push({ id: row.id, w: termWeight(df, total, null), term: row.term, df });
       continue;
     }
     seeds.push({ id: row.id, w: termWeight(df, total, null), term: row.term });
+  }
+
+  // 兜底：查询词**全部**被当成「太常见」挡掉了。
+  //
+  // 什么时候会这样：语料小、或者内容高度重复（同一段话在多个会话里各一份），
+  // 于是每个词的 df 都逼近 total。0.8.0 把摘要改成「一问一答」之后更容易撞上 ——
+  // 每块都含用户提问和助手回答，词覆盖更均匀，df 自然更高。
+  //
+  // 这时**宁可放宽也不能返回空**：用户搜东西，最糟的体验是没有结果，
+  // 而不是结果不够精确。退一步按 df 升序取相对最有区分度的几个词当种子。
+  let seedFallback = false;
+  if (seeds.length === 0 && tooCommon.length > 0) {
+    tooCommon.sort((a, b) => a.df - b.df);
+    for (const s of tooCommon.slice(0, 8)) seeds.push({ id: s.id, w: s.w, term: s.term });
+    seedFallback = true;
   }
 
   if (seeds.length === 0) {
@@ -629,6 +647,9 @@ export function gate(db, query, opts = {}) {
       spreadMs,
       lazy: hits.length >= limit,
       ms: Date.now() - started,
+      // true = 所有查询词都被「太常见」挡住，走了兜底才有的结果。
+      // 看到这个标记说明语料小或内容重复度高，别把这次的排序当真。
+      ...(seedFallback ? { seedFallback: true } : {}),
     },
   });
 }
