@@ -150,27 +150,28 @@ test('空白字符串当没填（不会被当成路径）', () => {
 // ★ 这条是整个 bug 的回归锁：
 // normalizeConfig 会把 defaults() 的 dataDir（C 盘）填进 cfg，
 // 早期版本拿 cfg.dataDir 判断，就永远走"用户指定了"分支，指针被无视。
-test('回归：defaults 填进 cfg 的 dataDir 绝不能盖掉位置指针', () => {
+test('回归：解析数据目录只看 rawDataDir，defaults 不许凭空填路径', () => {
   const env = { dshHome: 'C:\\Users\\x\\.dsh' };
 
-  // 先确认前提成立：defaults 确实填了一个非空的 C 盘路径
+  // 0.7.1 起 defaults() 不再把 <DSH_HOME>\session-vault 填进去。
+  // 原因：填了之后「配置里没写」和「配置里写了这个旧路径」在 cfg 上分不出来，
+  // 任何一处误用 cfg.dataDir 的代码都会静默回到旧目录（迁移到 D 盘后旧库又活过来）。
   const base = defaults(env);
-  assert.ok(base.dataDir, 'defaults() 不该返回空 dataDir（这是设计如此，所以才危险）');
-  assert.match(base.dataDir, /^C:\\/, 'defaults 应该指向 DSH_HOME');
+  assert.equal(base.dataDir, '', 'defaults() 必须留空，这样才能分清「没配置」和「配了旧路径」');
 
   const cfg = normalizeConfig({}, env);
-  assert.ok(cfg.dataDir, 'normalizeConfig 后 cfg.dataDir 必非空 —— 这正是坑所在');
+  assert.equal(cfg.dataDir, '', 'normalizeConfig 也不能凭空造一个路径出来');
 
-  // 正确做法：看 rawDataDir（用户原样填的 = 空），而不是 cfg.dataDir
+  // 核心约束不变：解析时只看 rawDataDir（用户原样填的），空就走指针
   const r = resolveDataDir({
     dshHome: env.dshHome,
     rawDataDir: '', // 用户什么都没填
     pointer: 'D:\\DSH_vault\\session-vault',
     pick: NO_PICK,
   });
-  assert.equal(r.source, 'pointer', '没填配置时必须走指针，不能被 defaults 的 C 盘顶掉');
+  assert.equal(r.source, 'pointer', '没填配置时必须走指针');
   assert.equal(r.dir, 'D:\\DSH_vault\\session-vault');
 
-  // 反证：如果错看 cfg.dataDir，就会得到 C 盘
-  assert.notEqual(r.dir, cfg.dataDir, '这正是用户遇到的症状：重启后还在 C 盘');
+  // 反证：结果绝不能是 DSH_HOME 底下那个旧目录
+  assert.notEqual(r.dir, join(env.dshHome, 'session-vault'), '绝不能回退到旧目录');
 });

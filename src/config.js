@@ -14,7 +14,16 @@ export function defaults(env) {
   const home = env.dshHome;
   return {
     enabled: true,
-    dataDir: join(home, 'session-vault'),
+    // ⚠️ 这里**故意留空**，不要写成 join(home, 'session-vault')。
+    //
+    // 数据目录的解析只认 rawDataDir（用户原样填的）→ 位置指针 → 自动探测，
+    // 见 src/datadir.js 的 resolveDataDir()。把旧路径填进默认值会有两个后果：
+    //   1. 「配置里没写」和「配置里写了这个路径」在 cfg 上分不出来（0.4.11 就是
+    //      这么丢掉指针的，表现是改了半天位置、重启还在老地方）
+    //   2. 任何一处误用 cfg.dataDir 的代码都会**静默回到旧目录**，而且看起来
+    //      完全正常 —— 用户迁到 D 盘之后旧目录又活过来，就是这么来的
+    // 空字符串 = 明确表示「没配置」，让这类 bug 在类型上就写不出来。
+    dataDir: '',
     sessionsRoot: join(home, 'sessions'),
 
     // ── 内容范围 ──

@@ -409,9 +409,9 @@ test('非法配置一律退回默认值，绝不抛错', () => {
   assert.equal(c.termMinDf, base.termMinDf);
 });
 
-test('空 dataDir 回退到 dshHome/session-vault', () => {
+test('空 dataDir 保持为空，由 resolveDataDir 决定真实目录', () => {
   const c = normalizeConfig({ dataDir: '' }, { dshHome: 'H' });
-  assert.ok(c.dataDir.endsWith('session-vault'));
+  assert.equal(c.dataDir, '', '不能回退成某个具体路径 —— 那会让「没配置」和「配了旧路径」分不出来');
 });
 
 test('分会话策略字典：保留合法映射，丢弃非法形状', () => {
